@@ -1,0 +1,1182 @@
+namespace bloodos
+
+// BloodOS kernel core. Zero-alloc, zero-float, no libc, no host services.
+// All kernel state lives in a caller-provided byte arena (64 KB), so the same
+// compiled code runs on a bare-metal .bss arena and in WASM linear memory.
+//
+// Arena map (byte offsets):
+//   0      header (magic, ticks, next pid, line, flags, output ring, rr cursor)
+//   64     line buffer (120 bytes)
+//   192    output ring (4096 bytes)
+//   4288   frame bitmap (256 bytes: 0 free, 1 kernel, 2 proc, 3 vfs)
+//   4544   frame owner (256 bytes: pid for proc frames, file slot for vfs frames)
+//   4800   task table (16 * 32 bytes)
+//   5312   file table (16 * 48 bytes)
+//   8192   frame data area (frames 32..255), file contents live here
+//   65536  end
+
+pub fn main() {
+    let arena: [u8; 65536] = [0; 65536]
+    let out: [u8; 64] = [0; 64]
+    let _ = kernel_init(mut arena)
+    let _ = kernel_input_char(mut arena, 'h')
+    let _ = kernel_read_output(mut arena, mut out)
+    let _ = kernel_tick(mut arena)
+    let _ = kernel_uptime(mut arena)
+    let _ = kernel_frames_used(mut arena)
+    let _ = kernel_frames_total()
+    let _ = kernel_frame_state(mut arena, 0)
+    let _ = kernel_process_count(mut arena)
+    let _ = kernel_process_pid(mut arena, 0)
+    let _ = kernel_process_state(mut arena, 0)
+    let _ = kernel_process_ticks(mut arena, 0)
+    let _ = kernel_process_pages(mut arena, 0)
+    let _ = kernel_process_name(mut arena, 0, mut out)
+    let _ = kernel_file_count(mut arena)
+    let _ = kernel_file_name(mut arena, 0, mut out)
+    let _ = kernel_file_size(mut arena, 0)
+    let _ = kernel_checksum(mut arena)
+}
+
+// ---------- layout ----------
+
+fn line_base() -> u64 { 64 }
+fn line_cap() -> u64 { 120 }
+fn out_base() -> u64 { 192 }
+fn out_cap() -> u64 { 4096 }
+fn bitmap_base() -> u64 { 4288 }
+fn owner_base() -> u64 { 4544 }
+fn task_base() -> u64 { 4800 }
+fn task_stride() -> u64 { 32 }
+fn file_base() -> u64 { 5312 }
+fn file_stride() -> u64 { 48 }
+fn kernel_frames() -> u64 { 32 }
+fn frame_size() -> u64 { 256 }
+fn frame_count() -> u64 { 256 }
+fn max_tasks() -> u64 { 16 }
+fn max_files() -> u64 { 16 }
+fn max_file_bytes() -> u64 { 512 }
+
+// header fields
+fn h_ticks() -> u64 { 4 }
+fn h_next_pid() -> u64 { 8 }
+fn h_line_len() -> u64 { 12 }
+fn h_flags() -> u64 { 16 }
+fn h_out_r() -> u64 { 20 }
+fn h_out_w() -> u64 { 24 }
+fn h_out_n() -> u64 { 28 }
+fn h_rr() -> u64 { 32 }
+
+// task states
+fn st_free() -> u8 { 0 }
+fn st_running() -> u8 { 1 }
+fn st_ready() -> u8 { 2 }
+fn st_sleeping() -> u8 { 3 }
+
+// ---------- raw arena access ----------
+
+fn rd(a: [u8], i: u64) -> u8 {
+    if i < a.len() { a[i] } else { 0 }
+}
+
+fn wr(mut a: [u8], i: u64, v: u8) {
+    if i < a.len() { a[i] = v }
+}
+
+fn rd32(a: [u8], i: u64) -> u32 {
+    rd(a, i).to_u32() | (rd(a, i + 1).to_u32() << 8) | (rd(a, i + 2).to_u32() << 16) | (rd(a, i + 3).to_u32() << 24)
+}
+
+@overflow(wrap)
+fn wr32(mut a: [u8], i: u64, v: u32) {
+    wr(mut a, i, (v & 255).to_u8())
+    wr(mut a, i + 1, ((v >> 8) & 255).to_u8())
+    wr(mut a, i + 2, ((v >> 16) & 255).to_u8())
+    wr(mut a, i + 3, ((v >> 24) & 255).to_u8())
+}
+
+fn ready(a: [u8]) -> bool {
+    a.len() >= 65536 && rd(a, 0) == 'B' && rd(a, 1) == 'O' && rd(a, 2) == 'S' && rd(a, 3) == '2'
+}
+
+// ---------- output ring ----------
+
+fn out_byte(mut a: [u8], b: u8) {
+    let n = rd32(a, h_out_n()).to_u64()
+    if n >= out_cap() {
+        // drop the oldest byte
+        let r = rd32(a, h_out_r()).to_u64()
+        wr32(mut a, h_out_r(), ((r + 1) % out_cap()).to_u32())
+        wr32(mut a, h_out_n(), (out_cap() - 1).to_u32())
+    }
+    let w = rd32(a, h_out_w()).to_u64()
+    wr(mut a, out_base() + w, b)
+    wr32(mut a, h_out_w(), ((w + 1) % out_cap()).to_u32())
+    let n2 = rd32(a, h_out_n())
+    wr32(mut a, h_out_n(), n2 + 1)
+}
+
+fn out_bytes(mut a: [u8], s: [u8]) {
+    for i in 0..s.len() {
+        out_byte(mut a, s[i])
+    }
+}
+
+fn out_u32(mut a: [u8], v: u32) {
+    let digits: [u8; 10] = [0; 10]
+    let n = 0u64
+    let x = v
+    if x == 0 {
+        out_byte(mut a, '0')
+    } else {
+        loop (x: u32 = x, n: u64 = 0) {
+            if x == 0 {
+                break
+            }
+            digits[n] = ((x % 10) + 48).to_u8()
+            continue(x / 10, n + 1)
+        }
+        // loop above cannot return n; recount
+        let count = 0u64
+        let y = v
+        loop (y: u32 = y, count: u64 = 0) {
+            if y == 0 { break }
+            continue(y / 10, count + 1)
+        }
+        let _ = n
+        let c = digit_count(v)
+        let _ = count
+        let k = c
+        loop (k: u64 = k) {
+            if k == 0 { break }
+            out_byte(mut a, digits[k - 1])
+            continue(k - 1)
+        }
+    }
+}
+
+fn digit_count(v: u32) -> u64 {
+    if v == 0 { 1 } else {
+        loop (y: u32 = v, c: u64 = 0) {
+            if y == 0 { break c }
+            continue(y / 10, c + 1)
+        }
+    }
+}
+
+fn out_pad(mut a: [u8], used: u64, width: u64) {
+    if used < width {
+        for _ in 0..(width - used) {
+            out_byte(mut a, ' ')
+        }
+    }
+}
+
+fn out_u32_pad(mut a: [u8], v: u32, width: u64) {
+    out_u32(mut a, v)
+    out_pad(mut a, digit_count(v), width)
+}
+
+fn prompt(mut a: [u8]) {
+    out_bytes(mut a, b"ksh> ")
+}
+
+// ---------- frames ----------
+
+fn frame_get(a: [u8], i: u64) -> u8 {
+    if i < frame_count() { rd(a, bitmap_base() + i) } else { 0 }
+}
+
+fn frame_set(mut a: [u8], i: u64, kind: u8, owner: u8) {
+    if i < frame_count() {
+        wr(mut a, bitmap_base() + i, kind)
+        wr(mut a, owner_base() + i, owner)
+    }
+}
+
+fn frames_used(a: [u8]) -> u32 {
+    let n = 0u32
+    for i in 0..frame_count() {
+        if frame_get(a, i) != 0 { n = n + 1 }
+    }
+    n
+}
+
+fn frames_of(a: [u8], kind: u8) -> u32 {
+    let n = 0u32
+    for i in 0..frame_count() {
+        if frame_get(a, i) == kind { n = n + 1 }
+    }
+    n
+}
+
+// Allocate `count` contiguous free frames in the data area. Returns start or 256 on failure.
+fn alloc_frames(mut a: [u8], count: u64, kind: u8, owner: u8) -> u64 {
+    if count == 0 { return 256 }
+    let start = kernel_frames()
+    loop (start: u64 = start) {
+        if start + count > frame_count() { break 256 }
+        let ok = true
+        for j in 0..count {
+            if frame_get(a, start + j) != 0 { ok = false }
+        }
+        if ok {
+            for j in 0..count {
+                frame_set(mut a, start + j, kind, owner)
+            }
+            break start
+        }
+        continue(start + 1)
+    }
+}
+
+fn free_owned(mut a: [u8], kind: u8, owner: u8) -> u32 {
+    let n = 0u32
+    for i in kernel_frames()..frame_count() {
+        if frame_get(a, i) == kind && rd(a, owner_base() + i) == owner {
+            frame_set(mut a, i, 0, 0)
+            n = n + 1
+        }
+    }
+    n
+}
+
+// ---------- tasks ----------
+
+fn task_off(slot: u64) -> u64 { task_base() + slot * task_stride() }
+
+fn task_pid(a: [u8], slot: u64) -> u32 { rd32(a, task_off(slot)) }
+fn task_state(a: [u8], slot: u64) -> u8 { rd(a, task_off(slot) + 4) }
+fn task_prio(a: [u8], slot: u64) -> u8 { rd(a, task_off(slot) + 5) }
+fn task_pages(a: [u8], slot: u64) -> u8 { rd(a, task_off(slot) + 6) }
+fn task_namelen(a: [u8], slot: u64) -> u64 { rd(a, task_off(slot) + 7).to_u64() }
+fn task_ticks(a: [u8], slot: u64) -> u32 { rd32(a, task_off(slot) + 8) }
+
+fn task_set_state(mut a: [u8], slot: u64, s: u8) { wr(mut a, task_off(slot) + 4, s) }
+
+fn task_name_eq(a: [u8], slot: u64, name: [u8]) -> bool {
+    let n = task_namelen(a, slot)
+    if n != name.len() { return false }
+    for i in 0..n {
+        if rd(a, task_off(slot) + 12 + i) != name[i] { return false }
+    }
+    true
+}
+
+fn task_create(mut a: [u8], slot: u64, pid: u32, state: u8, prio: u8, pages: u8, name: [u8]) {
+    let off = task_off(slot)
+    wr32(mut a, off, pid)
+    wr(mut a, off + 4, state)
+    wr(mut a, off + 5, prio)
+    wr(mut a, off + 6, pages)
+    let n = if name.len() > 16 { 16 } else { name.len() }
+    wr(mut a, off + 7, n.to_u8())
+    wr32(mut a, off + 8, 0)
+    for i in 0..16 {
+        wr(mut a, off + 12 + i, 0)
+    }
+    for i in 0..n {
+        wr(mut a, off + 12 + i, name[i])
+    }
+}
+
+fn find_free_task(a: [u8]) -> u64 {
+    for s in 0..max_tasks() {
+        if task_state(a, s) == st_free() { return s }
+    }
+    16
+}
+
+fn find_pid(a: [u8], pid: u32) -> u64 {
+    for s in 0..max_tasks() {
+        if task_state(a, s) != st_free() && task_pid(a, s) == pid { return s }
+    }
+    16
+}
+
+fn process_count(a: [u8]) -> u32 {
+    let n = 0u32
+    for s in 0..max_tasks() {
+        if task_state(a, s) != st_free() { n = n + 1 }
+    }
+    n
+}
+
+// ---------- files ----------
+
+fn file_off(slot: u64) -> u64 { file_base() + slot * file_stride() }
+fn file_used(a: [u8], slot: u64) -> bool { rd(a, file_off(slot)) != 0 }
+fn file_namelen(a: [u8], slot: u64) -> u64 { rd(a, file_off(slot) + 1).to_u64() }
+fn file_frames(a: [u8], slot: u64) -> u64 { rd(a, file_off(slot) + 2).to_u64() }
+fn file_start(a: [u8], slot: u64) -> u64 { rd(a, file_off(slot) + 3).to_u64() }
+fn file_size(a: [u8], slot: u64) -> u32 { rd32(a, file_off(slot) + 4) }
+
+fn file_name_eq(a: [u8], slot: u64, name: [u8]) -> bool {
+    if !file_used(a, slot) { return false }
+    let n = file_namelen(a, slot)
+    if n != name.len() { return false }
+    for i in 0..n {
+        if rd(a, file_off(slot) + 8 + i) != name[i] { return false }
+    }
+    true
+}
+
+fn find_file(a: [u8], name: [u8]) -> u64 {
+    for s in 0..max_files() {
+        if file_name_eq(a, s, name) { return s }
+    }
+    16
+}
+
+fn find_free_file(a: [u8]) -> u64 {
+    for s in 0..max_files() {
+        if !file_used(a, s) { return s }
+    }
+    16
+}
+
+fn file_count(a: [u8]) -> u32 {
+    let n = 0u32
+    for s in 0..max_files() {
+        if file_used(a, s) { n = n + 1 }
+    }
+    n
+}
+
+fn frames_needed(size: u64) -> u64 {
+    if size == 0 { 1 } else { (size + frame_size() - 1) / frame_size() }
+}
+
+fn file_clear_slot(mut a: [u8], slot: u64) {
+    let off = file_off(slot)
+    for i in 0..file_stride() {
+        wr(mut a, off + i, 0)
+    }
+}
+
+// Store bytes into frames starting at `start`.
+fn file_store(mut a: [u8], start: u64, data: [u8]) {
+    let base = start * frame_size()
+    for i in 0..data.len() {
+        wr(mut a, base + i, data[i])
+    }
+}
+
+fn file_create(mut a: [u8], path: [u8], data: [u8]) -> u32 {
+    // returns 0 ok, 1 no slot, 2 no frames, 3 too big, 4 bad name
+    if path.len() == 0 || path.len() > 32 { return 4 }
+    if data.len() > max_file_bytes() { return 3 }
+    let existing = find_file(a, path)
+    let slot = if existing < 16 { existing } else { find_free_file(a) }
+    if slot >= 16 { return 1 }
+    let need = frames_needed(data.len())
+    if existing < 16 {
+        free_owned(mut a, 3, slot.to_u8())
+    }
+    let start = alloc_frames(mut a, need, 3, slot.to_u8())
+    if start >= 256 {
+        return 2
+    }
+    let off = file_off(slot)
+    wr(mut a, off, 1)
+    wr(mut a, off + 1, path.len().to_u8())
+    wr(mut a, off + 2, need.to_u8())
+    wr(mut a, off + 3, start.to_u8())
+    wr32(mut a, off + 4, data.len().to_u32())
+    for i in 0..32 {
+        wr(mut a, off + 8 + i, 0)
+    }
+    for i in 0..path.len() {
+        wr(mut a, off + 8 + i, path[i])
+    }
+    // clear allocated frames then store
+    for j in 0..(need * frame_size()) {
+        wr(mut a, start * frame_size() + j, 0)
+    }
+    file_store(mut a, start, data)
+    0
+}
+
+// ---------- parsing ----------
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+fn skip_spaces(line: [u8], start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= line.len() { break i }
+        if !is_space(line[i]) { break i }
+        continue(i + 1)
+    }
+}
+
+fn word_end(line: [u8], start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= line.len() { break i }
+        if is_space(line[i]) { break i }
+        continue(i + 1)
+    }
+}
+
+fn slice_eq(s: [u8], lit: [u8]) -> bool {
+    if s.len() != lit.len() { return false }
+    for i in 0..s.len() {
+        if s[i] != lit[i] { return false }
+    }
+    true
+}
+
+fn parse_pid(s: [u8]) -> u32 {
+    if s.len() == 0 { return 4294967295 }
+    let v = 0u32
+    for i in 0..s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' { return 4294967295 }
+        let d = (c - '0').to_u32()
+        if v > 429496729 { return 4294967295 }
+        v = v * 10 + d
+    }
+    v
+}
+
+// ---------- commands ----------
+
+fn state_name(s: u8) -> [u8] {
+    if s == st_running() { b"running" }
+    else if s == st_ready() { b"ready" }
+    else if s == st_sleeping() { b"sleeping" }
+    else { b"free" }
+}
+
+fn cmd_help(mut a: [u8]) {
+    out_bytes(mut a, b"commands:\n")
+    out_bytes(mut a, b"  help                 show this list\n")
+    out_bytes(mut a, b"  uname                kernel name and targets\n")
+    out_bytes(mut a, b"  uptime               ticks since boot\n")
+    out_bytes(mut a, b"  ps                   list tasks\n")
+    out_bytes(mut a, b"  spawn <name>         start a task\n")
+    out_bytes(mut a, b"  kill <pid>           stop a task (pid 0 and 1 are protected)\n")
+    out_bytes(mut a, b"  ls                   list files\n")
+    out_bytes(mut a, b"  cat <path>           print a file\n")
+    out_bytes(mut a, b"  write <path> <text>  create or replace a file\n")
+    out_bytes(mut a, b"  rm <path>            remove a file\n")
+    out_bytes(mut a, b"  mem                  frame allocator and bitmap\n")
+    out_bytes(mut a, b"  echo <text>          print text\n")
+    out_bytes(mut a, b"  clear                clear the screen\n")
+    out_bytes(mut a, b"  reboot               restart the kernel\n")
+    out_bytes(mut a, b"  halt                 stop the machine\n")
+}
+
+fn cmd_uname(mut a: [u8]) {
+    out_bytes(mut a, b"BloodOS 0.2.0 blood-kernel x86_64+wasm32\n")
+}
+
+fn cmd_uptime(mut a: [u8]) {
+    out_bytes(mut a, b"up ")
+    out_u32(mut a, rd32(a, h_ticks()))
+    out_bytes(mut a, b" ticks\n")
+}
+
+fn cmd_ps(mut a: [u8]) {
+    out_bytes(mut a, b"PID  STATE     PRI  TICKS  PAGES  NAME\n")
+    for s in 0..max_tasks() {
+        let st = task_state(a, s)
+        if st != st_free() {
+            out_u32_pad(mut a, task_pid(a, s), 5)
+            let name = state_name(st)
+            out_bytes(mut a, name)
+            out_pad(mut a, name.len(), 10)
+            out_u32_pad(mut a, task_prio(a, s).to_u32(), 5)
+            out_u32_pad(mut a, task_ticks(a, s), 7)
+            out_u32_pad(mut a, task_pages(a, s).to_u32(), 7)
+            let n = task_namelen(a, s)
+            for i in 0..n {
+                out_byte(mut a, rd(a, task_off(s) + 12 + i))
+            }
+            out_byte(mut a, '\n')
+        }
+    }
+}
+
+fn cmd_spawn(mut a: [u8], name: [u8]) {
+    if name.len() == 0 {
+        out_bytes(mut a, b"spawn: missing name\n")
+        return
+    }
+    if name.len() > 16 {
+        out_bytes(mut a, b"spawn: name too long\n")
+        return
+    }
+    let slot = find_free_task(a)
+    if slot >= 16 {
+        out_bytes(mut a, b"spawn: task table full\n")
+        return
+    }
+    let pages = 4u64
+    let pid = rd32(a, h_next_pid())
+    let start = alloc_frames(mut a, pages, 2, pid.to_u8())
+    if start >= 256 {
+        out_bytes(mut a, b"spawn: out of frames\n")
+        return
+    }
+    let _ = start
+    task_create(mut a, slot, pid, st_ready(), 1, pages.to_u8(), name)
+    wr32(mut a, h_next_pid(), pid + 1)
+    out_bytes(mut a, b"spawned ")
+    out_bytes(mut a, name)
+    out_bytes(mut a, b" pid ")
+    out_u32(mut a, pid)
+    out_bytes(mut a, b" pages 4\n")
+}
+
+fn cmd_kill(mut a: [u8], arg: [u8]) {
+    if arg.len() == 0 {
+        out_bytes(mut a, b"kill: missing pid\n")
+        return
+    }
+    let pid = parse_pid(arg)
+    if pid == 4294967295 {
+        out_bytes(mut a, b"kill: invalid pid\n")
+        return
+    }
+    if pid == 0 || pid == 1 {
+        out_bytes(mut a, b"kill: pid ")
+        out_u32(mut a, pid)
+        out_bytes(mut a, b" is protected\n")
+        return
+    }
+    let slot = find_pid(a, pid)
+    if slot >= 16 {
+        out_bytes(mut a, b"kill: no such pid\n")
+        return
+    }
+    free_owned(mut a, 2, pid.to_u8())
+    let off = task_off(slot)
+    for i in 0..task_stride() {
+        wr(mut a, off + i, 0)
+    }
+    out_bytes(mut a, b"killed pid ")
+    out_u32(mut a, pid)
+    out_byte(mut a, '\n')
+}
+
+fn cmd_ls(mut a: [u8]) {
+    for s in 0..max_files() {
+        if file_used(a, s) {
+            let n = file_namelen(a, s)
+            for i in 0..n {
+                out_byte(mut a, rd(a, file_off(s) + 8 + i))
+            }
+            out_pad(mut a, n, 16)
+            out_u32(mut a, file_size(a, s))
+            out_bytes(mut a, b" bytes\n")
+        }
+    }
+}
+
+fn cmd_cat(mut a: [u8], path: [u8]) {
+    if path.len() == 0 {
+        out_bytes(mut a, b"cat: missing path\n")
+        return
+    }
+    let slot = find_file(a, path)
+    if slot >= 16 {
+        out_bytes(mut a, b"cat: no such file\n")
+        return
+    }
+    let start = file_start(a, slot)
+    let size = file_size(a, slot).to_u64()
+    let base = start * frame_size()
+    for i in 0..size {
+        out_byte(mut a, rd(a, base + i))
+    }
+    if size == 0 || rd(a, base + size - 1) != '\n' {
+        out_byte(mut a, '\n')
+    }
+}
+
+fn cmd_write(mut a: [u8], path: [u8], text: [u8]) {
+    if path.len() == 0 {
+        out_bytes(mut a, b"write: missing path\n")
+        return
+    }
+    let rc = file_create(mut a, path, text)
+    if rc == 0 {
+        out_bytes(mut a, b"wrote ")
+        out_u32(mut a, text.len().to_u32())
+        out_bytes(mut a, b" bytes to ")
+        out_bytes(mut a, path)
+        out_byte(mut a, '\n')
+    } else if rc == 1 {
+        out_bytes(mut a, b"write: file table full\n")
+    } else if rc == 2 {
+        out_bytes(mut a, b"write: out of frames\n")
+    } else if rc == 3 {
+        out_bytes(mut a, b"write: file too large\n")
+    } else {
+        out_bytes(mut a, b"write: bad path\n")
+    }
+}
+
+fn cmd_rm(mut a: [u8], path: [u8]) {
+    if path.len() == 0 {
+        out_bytes(mut a, b"rm: missing path\n")
+        return
+    }
+    let slot = find_file(a, path)
+    if slot >= 16 {
+        out_bytes(mut a, b"rm: no such file\n")
+        return
+    }
+    free_owned(mut a, 3, slot.to_u8())
+    file_clear_slot(mut a, slot)
+    out_bytes(mut a, b"removed ")
+    out_bytes(mut a, path)
+    out_byte(mut a, '\n')
+}
+
+fn cmd_mem(mut a: [u8]) {
+    let used = frames_used(a)
+    out_bytes(mut a, b"frames 256  used ")
+    out_u32(mut a, used)
+    out_bytes(mut a, b"  free ")
+    out_u32(mut a, 256 - used)
+    out_byte(mut a, '\n')
+    out_bytes(mut a, b"kernel ")
+    out_u32(mut a, frames_of(a, 1))
+    out_bytes(mut a, b"  proc ")
+    out_u32(mut a, frames_of(a, 2))
+    out_bytes(mut a, b"  vfs ")
+    out_u32(mut a, frames_of(a, 3))
+    out_byte(mut a, '\n')
+    out_bytes(mut a, b"bitmap:\n")
+    for row in 0..16 {
+        for col in 0..16 {
+            let v = frame_get(a, row * 16 + col)
+            out_byte(mut a, v + 48)
+        }
+        out_byte(mut a, '\n')
+    }
+}
+
+fn cmd_echo(mut a: [u8], text: [u8]) {
+    out_bytes(mut a, text)
+    out_byte(mut a, '\n')
+}
+
+fn exec_line(mut a: [u8], line: [u8]) {
+    let i0 = skip_spaces(line, 0)
+    if i0 >= line.len() { return }
+    let i1 = word_end(line, i0)
+    let cmd = line[i0..i1]
+    let a0 = skip_spaces(line, i1)
+    let a1 = word_end(line, a0)
+    let arg1 = line[a0..a1]
+    let rest_at = skip_spaces(line, a1)
+    let rest = if rest_at < line.len() { line[rest_at..line.len()] } else { line[line.len()..line.len()] }
+    let tail = if a0 < line.len() { line[a0..line.len()] } else { line[line.len()..line.len()] }
+
+    if slice_eq(cmd, b"help") { cmd_help(mut a) }
+    else if slice_eq(cmd, b"uname") { cmd_uname(mut a) }
+    else if slice_eq(cmd, b"uptime") { cmd_uptime(mut a) }
+    else if slice_eq(cmd, b"ps") { cmd_ps(mut a) }
+    else if slice_eq(cmd, b"spawn") { cmd_spawn(mut a, arg1) }
+    else if slice_eq(cmd, b"kill") { cmd_kill(mut a, arg1) }
+    else if slice_eq(cmd, b"ls") { cmd_ls(mut a) }
+    else if slice_eq(cmd, b"cat") { cmd_cat(mut a, arg1) }
+    else if slice_eq(cmd, b"write") { cmd_write(mut a, arg1, rest) }
+    else if slice_eq(cmd, b"rm") { cmd_rm(mut a, arg1) }
+    else if slice_eq(cmd, b"mem") { cmd_mem(mut a) }
+    else if slice_eq(cmd, b"echo") { cmd_echo(mut a, tail) }
+    else if slice_eq(cmd, b"clear") { out_byte(mut a, 12) }
+    else if slice_eq(cmd, b"reboot") {
+        out_bytes(mut a, b"reboot requested\n")
+        wr32(mut a, h_flags(), 2)
+    }
+    else if slice_eq(cmd, b"halt") {
+        out_bytes(mut a, b"halt requested\n")
+        wr32(mut a, h_flags(), 1)
+    }
+    else {
+        out_bytes(mut a, b"ksh: unknown command: ")
+        out_bytes(mut a, cmd)
+        out_byte(mut a, '\n')
+    }
+}
+
+fn seed(mut a: [u8]) {
+    // tasks
+    task_create(mut a, 0, 0, st_ready(), 0, 1, b"idle")
+    task_create(mut a, 1, 1, st_ready(), 1, 2, b"init")
+    task_create(mut a, 2, 2, st_ready(), 1, 2, b"tty0")
+    task_create(mut a, 3, 3, st_sleeping(), 1, 3, b"vfsd")
+    task_create(mut a, 4, 4, st_running(), 1, 2, b"ksh")
+    let _ = alloc_frames(mut a, 1, 2, 0)
+    let _ = alloc_frames(mut a, 2, 2, 1)
+    let _ = alloc_frames(mut a, 2, 2, 2)
+    let _ = alloc_frames(mut a, 3, 2, 3)
+    let _ = alloc_frames(mut a, 2, 2, 4)
+    wr32(mut a, h_next_pid(), 5)
+    wr32(mut a, h_rr(), 4)
+
+    let _ = file_create(mut a, b"/etc/motd", b"Welcome to BloodOS.\nOne Blood kernel, two targets: x86_64 and wasm32.\n")
+    let _ = file_create(mut a, b"/etc/version", b"BloodOS 0.2.0\n")
+    let _ = file_create(mut a, b"/proc/cpuinfo", b"arch: x86_64 / wasm32\nmode: freestanding\n")
+    let _ = file_create(mut a, b"/proc/meminfo", b"arena: 65536 bytes\nframes: 256 x 256 bytes\n")
+    let _ = file_create(mut a, b"/README", b"BloodOS is a zero-alloc kernel written in Blood.\n")
+}
+
+// ---------- exports ----------
+
+fn k_init(mut arena: [u8]) -> u32 {
+    if arena.len() < 65536 { return 1 }
+    for i in 0..65536 {
+        arena[i] = 0
+    }
+    wr(mut arena, 0, 'B')
+    wr(mut arena, 1, 'O')
+    wr(mut arena, 2, 'S')
+    wr(mut arena, 3, '2')
+    for i in 0..kernel_frames() {
+        frame_set(mut arena, i, 1, 0)
+    }
+    seed(mut arena)
+    out_bytes(mut arena, b"BloodOS 0.2.0  x86_64 / wasm32\n")
+    out_bytes(mut arena, b"zero-alloc Blood kernel, 64 KB arena\n")
+    out_bytes(mut arena, b"ksh ready. type 'help'\n")
+    prompt(mut arena)
+    0
+}
+
+fn k_input(mut arena: [u8], ch: u8) -> u32 {
+    if !ready(arena) { return 0 }
+    if ch == '\n' || ch == '\r' {
+        out_byte(mut arena, '\n')
+        let n = rd32(arena, h_line_len()).to_u64()
+        // copy line out? exec reads arena line while writing arena. Copy to local array.
+        let buf: [u8; 120] = [0; 120]
+        for i in 0..n {
+            buf[i] = rd(arena, line_base() + i)
+        }
+        wr32(mut arena, h_line_len(), 0)
+        exec_line(mut arena, buf[0..n])
+        let flags = rd32(arena, h_flags())
+        wr32(mut arena, h_flags(), 0)
+        if flags == 0 {
+            prompt(mut arena)
+        }
+        flags
+    } else if ch == 8 || ch == 127 {
+        let n = rd32(arena, h_line_len())
+        if n > 0 {
+            wr32(mut arena, h_line_len(), n - 1)
+            out_byte(mut arena, 8)
+            out_byte(mut arena, ' ')
+            out_byte(mut arena, 8)
+        }
+        0
+    } else if ch >= 32 && ch < 127 {
+        let n = rd32(arena, h_line_len()).to_u64()
+        if n < line_cap() {
+            wr(mut arena, line_base() + n, ch)
+            wr32(mut arena, h_line_len(), (n + 1).to_u32())
+            out_byte(mut arena, ch)
+        }
+        0
+    } else {
+        0
+    }
+}
+
+fn k_read(mut arena: [u8], mut out: [u8]) -> u32 {
+    if !ready(arena) { return 0 }
+    let copied = 0u64
+    loop (copied: u64 = copied) {
+        let n = rd32(arena, h_out_n()).to_u64()
+        if n == 0 || copied >= out.len() { break copied.to_u32() }
+        let r = rd32(arena, h_out_r()).to_u64()
+        out[copied] = rd(arena, out_base() + r)
+        wr32(mut arena, h_out_r(), ((r + 1) % out_cap()).to_u32())
+        wr32(mut arena, h_out_n(), (n - 1).to_u32())
+        continue(copied + 1)
+    }
+}
+
+@overflow(wrap)
+fn k_tick(mut arena: [u8]) -> u32 {
+    if !ready(arena) { return 0 }
+    let t = rd32(arena, h_ticks())
+    wr32(mut arena, h_ticks(), t + 1)
+
+    // advance ticks of the running task, then rotate
+    let cur = rd32(arena, h_rr()).to_u64()
+    if cur < max_tasks() && task_state(arena, cur) == st_running() {
+        let tt = task_ticks(arena, cur)
+        wr32(mut arena, task_off(cur) + 8, tt + 1)
+        task_set_state(mut arena, cur, st_ready())
+    }
+    let start = if cur < max_tasks() { cur } else { 0 }
+    let picked = 16u64
+    for step in 1..=max_tasks() {
+        let s = (start + step) % max_tasks()
+        let st = task_state(arena, s)
+        if picked == 16 && (st == st_ready() || st == st_running()) {
+            picked = s
+        }
+    }
+    if picked < 16 {
+        task_set_state(mut arena, picked, st_running())
+        wr32(mut arena, h_rr(), picked.to_u32())
+    }
+    rd32(arena, h_ticks())
+}
+
+fn k_uptime(mut arena: [u8]) -> u32 {
+    if !ready(arena) { 0 } else { rd32(arena, h_ticks()) }
+}
+
+fn k_frames_used(mut arena: [u8]) -> u32 {
+    if !ready(arena) { 0 } else { frames_used(arena) }
+}
+
+fn k_frames_total() -> u32 { 256 }
+
+fn k_frame_state(mut arena: [u8], index: u32) -> u32 {
+    if !ready(arena) { 0 } else { frame_get(arena, index.to_u64()).to_u32() }
+}
+
+fn k_process_count(mut arena: [u8]) -> u32 {
+    if !ready(arena) { 0 } else { process_count(arena) }
+}
+
+fn k_process_pid(mut arena: [u8], slot: u32) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_tasks() { 0 } else { task_pid(arena, slot.to_u64()) }
+}
+
+fn k_process_state(mut arena: [u8], slot: u32) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_tasks() { 0 } else { task_state(arena, slot.to_u64()).to_u32() }
+}
+
+fn k_process_ticks(mut arena: [u8], slot: u32) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_tasks() { 0 } else { task_ticks(arena, slot.to_u64()) }
+}
+
+fn k_process_pages(mut arena: [u8], slot: u32) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_tasks() { 0 } else { task_pages(arena, slot.to_u64()).to_u32() }
+}
+
+fn k_process_name(mut arena: [u8], slot: u32, mut out: [u8]) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_tasks() { return 0 }
+    let s = slot.to_u64()
+    if task_state(arena, s) == st_free() { return 0 }
+    let n = task_namelen(arena, s)
+    let m = if n < out.len() { n } else { out.len() }
+    for i in 0..m {
+        out[i] = rd(arena, task_off(s) + 12 + i)
+    }
+    m.to_u32()
+}
+
+fn k_file_count(mut arena: [u8]) -> u32 {
+    if !ready(arena) { 0 } else { file_count(arena) }
+}
+
+fn k_file_name(mut arena: [u8], slot: u32, mut out: [u8]) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_files() { return 0 }
+    let s = slot.to_u64()
+    if !file_used(arena, s) { return 0 }
+    let n = file_namelen(arena, s)
+    let m = if n < out.len() { n } else { out.len() }
+    for i in 0..m {
+        out[i] = rd(arena, file_off(s) + 8 + i)
+    }
+    m.to_u32()
+}
+
+fn k_file_size(mut arena: [u8], slot: u32) -> u32 {
+    if !ready(arena) || slot.to_u64() >= max_files() { 0 }
+    else if !file_used(arena, slot.to_u64()) { 0 }
+    else { file_size(arena, slot.to_u64()) }
+}
+
+@overflow(wrap)
+fn k_checksum(mut arena: [u8]) -> u32 {
+    if !ready(arena) { return 0 }
+    let sum = 2166136261u32
+    for i in 0..frame_count() {
+        sum = (sum ^ frame_get(arena, i).to_u32()) * 16777619
+    }
+    sum = (sum ^ rd32(arena, h_ticks())) * 16777619
+    sum = (sum ^ process_count(arena)) * 16777619
+    sum = (sum ^ file_count(arena)) * 16777619
+    sum
+}
+
+priv fn type_line(mut arena: [u8], s: [u8]) -> u32 {
+    let flags = 0u32
+    for i in 0..s.len() {
+        flags = k_input(mut arena, s[i])
+    }
+    flags
+}
+
+priv fn enter(mut arena: [u8]) -> u32 {
+    k_input(mut arena, '\n')
+}
+
+priv fn drain(mut arena: [u8], mut out: [u8]) -> u64 {
+    k_read(mut arena, mut out).to_u64()
+}
+
+priv fn contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() { return false }
+    for i in 0..(hay.len() - needle.len() + 1) {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "boot init seeds tasks, files, and prompt" {
+    let arena: [u8; 65536] = [0; 65536]
+    assert k_init(mut arena) == 0
+    assert k_process_count(mut arena) == 5
+    assert k_file_count(mut arena) == 5
+    assert k_frames_total() == 256
+    assert k_uptime(mut arena) == 0
+    let out: [u8; 512] = [0; 512]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"BloodOS 0.2.0")
+    assert contains(out[0..n], b"ksh> ")
+    assert k_process_pid(mut arena, 0) == 0
+    assert k_process_pid(mut arena, 4) == 4
+    assert k_process_state(mut arena, 4) == 1
+    let name: [u8; 16] = [0; 16]
+    let nn = k_process_name(mut arena, 4, mut name)
+    assert name[0..nn] == b"ksh"
+}
+
+test "ps lists seeded tasks" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"ps")
+    let _ = enter(mut arena)
+    let out: [u8; 1024] = [0; 1024]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"idle")
+    assert contains(out[0..n], b"init")
+    assert contains(out[0..n], b"tty0")
+    assert contains(out[0..n], b"vfsd")
+    assert contains(out[0..n], b"ksh")
+    assert contains(out[0..n], b"PID")
+}
+
+test "spawn adds a task and allocates frames" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let before = k_frames_used(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"spawn netd")
+    let _ = enter(mut arena)
+    let out: [u8; 512] = [0; 512]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"spawned netd pid 5 pages 4")
+    assert k_process_count(mut arena) == 6
+    assert k_frames_used(mut arena) == before + 4
+    let _ = type_line(mut arena, b"ps")
+    let _ = enter(mut arena)
+    let out2: [u8; 1024] = [0; 1024]
+    let n2 = drain(mut arena, mut out2)
+    assert contains(out2[0..n2], b"netd")
+}
+
+test "kill removes a spawned task and frees frames" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let before = k_frames_used(mut arena)
+    let _ = type_line(mut arena, b"spawn netd")
+    let _ = enter(mut arena)
+    let _ = type_line(mut arena, b"kill 5")
+    let _ = enter(mut arena)
+    let sink: [u8; 2048] = [0; 2048]
+    let n = drain(mut arena, mut sink)
+    assert contains(sink[0..n], b"killed pid 5")
+    assert k_process_count(mut arena) == 5
+    assert k_frames_used(mut arena) == before
+}
+
+test "protected pids cannot be killed" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"kill 0")
+    let _ = enter(mut arena)
+    let out: [u8; 512] = [0; 512]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"pid 0 is protected")
+    let _ = type_line(mut arena, b"kill 1")
+    let _ = enter(mut arena)
+    let out2: [u8; 512] = [0; 512]
+    let n2 = drain(mut arena, mut out2)
+    assert contains(out2[0..n2], b"pid 1 is protected")
+    assert k_process_count(mut arena) == 5
+}
+
+test "vfs ls cat write and rm" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"ls")
+    let _ = enter(mut arena)
+    let out: [u8; 1024] = [0; 1024]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"/etc/motd")
+    assert contains(out[0..n], b"/etc/version")
+    assert contains(out[0..n], b"/proc/cpuinfo")
+    assert contains(out[0..n], b"/proc/meminfo")
+    assert contains(out[0..n], b"/README")
+
+    let _ = type_line(mut arena, b"cat /etc/motd")
+    let _ = enter(mut arena)
+    let out2: [u8; 1024] = [0; 1024]
+    let n2 = drain(mut arena, mut out2)
+    assert contains(out2[0..n2], b"Welcome to BloodOS.")
+
+    let before = k_frames_used(mut arena)
+    let files = k_file_count(mut arena)
+    let _ = type_line(mut arena, b"write /hello Blood bare-metal works!")
+    let _ = enter(mut arena)
+    let out3: [u8; 512] = [0; 512]
+    let n3 = drain(mut arena, mut out3)
+    assert contains(out3[0..n3], b"wrote 23 bytes to /hello")
+    assert k_file_count(mut arena) == files + 1
+    assert k_frames_used(mut arena) == before + 1
+
+    let _ = type_line(mut arena, b"cat /hello")
+    let _ = enter(mut arena)
+    let out4: [u8; 512] = [0; 512]
+    let n4 = drain(mut arena, mut out4)
+    assert contains(out4[0..n4], b"Blood bare-metal works!")
+
+    let _ = type_line(mut arena, b"rm /hello")
+    let _ = enter(mut arena)
+    let out5: [u8; 512] = [0; 512]
+    let n5 = drain(mut arena, mut out5)
+    assert contains(out5[0..n5], b"removed /hello")
+    assert k_file_count(mut arena) == files
+    assert k_frames_used(mut arena) == before
+}
+
+test "mem reports frame accounting" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"mem")
+    let _ = enter(mut arena)
+    let out: [u8; 2048] = [0; 2048]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"frames 256")
+    assert contains(out[0..n], b"bitmap:")
+    assert k_frame_state(mut arena, 0) == 1
+    assert k_frames_used(mut arena) > 32
+}
+
+test "backspace edits the line" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let sink: [u8; 512] = [0; 512]
+    let _ = drain(mut arena, mut sink)
+    let _ = type_line(mut arena, b"unameX")
+    let _ = k_input(mut arena, 8)
+    let _ = enter(mut arena)
+    let out: [u8; 512] = [0; 512]
+    let n = drain(mut arena, mut out)
+    assert contains(out[0..n], b"BloodOS 0.2.0 blood-kernel x86_64+wasm32")
+    assert !contains(out[0..n], b"unknown command")
+}
+
+test "halt and reboot return status flags" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    let _ = type_line(mut arena, b"halt")
+    assert enter(mut arena) == 1
+    let _ = k_init(mut arena)
+    let _ = type_line(mut arena, b"reboot")
+    assert enter(mut arena) == 2
+}
+
+test "tick advances uptime and rotates running task" {
+    let arena: [u8; 65536] = [0; 65536]
+    let _ = k_init(mut arena)
+    assert k_tick(mut arena) == 1
+    assert k_uptime(mut arena) == 1
+    let _ = k_tick(mut arena)
+    assert k_uptime(mut arena) == 2
+    let running = 0u32
+    for s in 0..16 {
+        if k_process_state(mut arena, s.to_u32()) == 1 { running = running + 1 }
+    }
+    assert running == 1
+}
+
+@export("kernel_init")
+pub fn kernel_init(mut arena: [u8]) -> u32 { k_init(mut arena) }
+
+@export("kernel_input_char")
+pub fn kernel_input_char(mut arena: [u8], ch: u8) -> u32 { k_input(mut arena, ch) }
+
+@export("kernel_read_output")
+pub fn kernel_read_output(mut arena: [u8], mut out: [u8]) -> u32 { k_read(mut arena, mut out) }
+
+@export("kernel_tick")
+pub fn kernel_tick(mut arena: [u8]) -> u32 { k_tick(mut arena) }
+
+@export("kernel_uptime")
+pub fn kernel_uptime(mut arena: [u8]) -> u32 { k_uptime(mut arena) }
+
+@export("kernel_frames_used")
+pub fn kernel_frames_used(mut arena: [u8]) -> u32 { k_frames_used(mut arena) }
+
+@export("kernel_frames_total")
+pub fn kernel_frames_total() -> u32 { k_frames_total() }
+
+@export("kernel_frame_state")
+pub fn kernel_frame_state(mut arena: [u8], index: u32) -> u32 { k_frame_state(mut arena, index) }
+
+@export("kernel_process_count")
+pub fn kernel_process_count(mut arena: [u8]) -> u32 { k_process_count(mut arena) }
+
+@export("kernel_process_pid")
+pub fn kernel_process_pid(mut arena: [u8], slot: u32) -> u32 { k_process_pid(mut arena, slot) }
+
+@export("kernel_process_state")
+pub fn kernel_process_state(mut arena: [u8], slot: u32) -> u32 { k_process_state(mut arena, slot) }
+
+@export("kernel_process_ticks")
+pub fn kernel_process_ticks(mut arena: [u8], slot: u32) -> u32 { k_process_ticks(mut arena, slot) }
+
+@export("kernel_process_pages")
+pub fn kernel_process_pages(mut arena: [u8], slot: u32) -> u32 { k_process_pages(mut arena, slot) }
+
+@export("kernel_process_name")
+pub fn kernel_process_name(mut arena: [u8], slot: u32, mut out: [u8]) -> u32 { k_process_name(mut arena, slot, mut out) }
+
+@export("kernel_file_count")
+pub fn kernel_file_count(mut arena: [u8]) -> u32 { k_file_count(mut arena) }
+
+@export("kernel_file_name")
+pub fn kernel_file_name(mut arena: [u8], slot: u32, mut out: [u8]) -> u32 { k_file_name(mut arena, slot, mut out) }
+
+@export("kernel_file_size")
+pub fn kernel_file_size(mut arena: [u8], slot: u32) -> u32 { k_file_size(mut arena, slot) }
+
+@export("kernel_checksum")
+pub fn kernel_checksum(mut arena: [u8]) -> u32 { k_checksum(mut arena) }
