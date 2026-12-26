@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodOS</title>
+<style>
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url(data:font/ttf;base64,__FONT_B64__) format("truetype");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+:root {
+  --bg: #0B0C0E;
+  --panel: #111317;
+  --elev: #161920;
+  --line: rgba(255,255,255,0.08);
+  --line-strong: rgba(255,255,255,0.14);
+  --muted: #8A909E;
+  --text: #ECEEF2;
+  --blood: #E5484D;
+  --run: #3ECF8E;
+  --vfs: #F5A623;
+  --ready: #5E6AD2;
+  --sleep: #8A909E;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); }
+body {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  line-height: 1.45;
+  min-height: 100%;
+}
+button { font: inherit; color: inherit; }
+.app { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+.top {
+  height: 58px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: #0E1013;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.02em; font-size: 15px; }
+.pulse {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--blood);
+  box-shadow: 0 0 0 0 rgba(229,72,77,0.55);
+  animation: pulse 1.8s ease-out infinite;
+}
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(229,72,77,0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(229,72,77,0); }
+  100% { box-shadow: 0 0 0 0 rgba(229,72,77,0); }
+}
+.pill {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  letter-spacing: 0.01em;
+}
+.pill b { color: var(--text); font-weight: 500; }
+.spacer { flex: 1; }
+.stat { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; min-width: 72px; }
+.stat span { color: var(--muted); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; }
+.stat strong { font-weight: 500; font-size: 13px; }
+.btn {
+  border: 1px solid var(--line);
+  background: var(--elev);
+  border-radius: 8px;
+  padding: 6px 11px;
+  cursor: pointer;
+  transition: border-color 160ms cubic-bezier(0.23,1,0.32,1), background 160ms cubic-bezier(0.23,1,0.32,1), transform 120ms cubic-bezier(0.23,1,0.32,1);
+}
+.btn:hover { border-color: var(--line-strong); background: #1b1f28; }
+.btn:active { transform: scale(0.97); }
+.btn:focus-visible { outline: 2px solid rgba(229,72,77,0.7); outline-offset: 2px; }
+.btn.primary { border-color: rgba(229,72,77,0.45); color: #fff; background: #1a1214; }
+.main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr);
+  gap: 14px;
+  padding: 14px;
+  min-height: 0;
+}
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.panel-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.panel-h h2 { margin: 0; font-size: 12px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.panel-h .meta { color: var(--muted); font-size: 11px; }
+.term {
+  flex: 1;
+  overflow: auto;
+  padding: 14px 16px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #d7dbe3;
+  min-height: 280px;
+}
+.term .prompt { color: var(--blood); }
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--line);
+}
+.input-row .prompt { color: var(--blood); }
+#line {
+  flex: 1;
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  caret-color: var(--blood);
+  min-width: 0;
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 12px; }
+.chip {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 9px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.chip:hover { color: var(--text); border-color: var(--line-strong); }
+.inspector { overflow: auto; }
+.block { padding: 10px 14px 10px; border-bottom: 1px solid var(--line); }
+.block:last-child { border-bottom: 0; }
+.block h3 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+}
+.legend { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; color: var(--muted); font-size: 11px; }
+.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(16, 11px);
+  gap: 3px;
+  justify-content: start;
+}
+.cell { width: 11px; height: 11px; border-radius: 2px; background: #1c2028; }
+.cell.k { background: var(--blood); }
+.cell.p { background: var(--run); }
+.cell.v { background: var(--vfs); }
+.cell.f { background: #1a1d24; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.04); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { text-align: left; color: var(--muted); font-weight: 500; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; padding: 0 6px 6px; }
+td { padding: 6px; border-top: 1px solid var(--line); vertical-align: middle; }
+.badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  border: 1px solid transparent;
+}
+.badge.running { color: var(--run); background: rgba(62,207,142,0.1); border-color: rgba(62,207,142,0.25); }
+.badge.ready { color: #9aa3ee; background: rgba(94,106,210,0.12); border-color: rgba(94,106,210,0.28); }
+.badge.sleeping { color: var(--muted); background: rgba(138,144,158,0.1); border-color: rgba(138,144,158,0.22); }
+.kill {
+  border: 1px solid rgba(255,255,255,0.16);
+  background: #161920;
+  color: #c5c9d2;
+  border-radius: 6px;
+  padding: 2px 7px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.kill:hover { color: var(--blood); border-color: rgba(229,72,77,0.45); }
+.kill:disabled { opacity: 0.35; cursor: default; }
+.file {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  padding: 8px 2px;
+  cursor: pointer;
+  text-align: left;
+}
+.file:first-of-type { border-top: 0; }
+.file:hover span:first-child { color: #fff; }
+.file span:last-child { color: var(--muted); }
+@media (max-width: 980px) {
+  html, body { overflow: auto; }
+  .app { height: auto; overflow: visible; }
+  .main { grid-template-columns: 1fr; }
+  .top { flex-wrap: wrap; height: auto; padding: 10px 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse { animation: none; }
+  .btn { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><span class="pulse" aria-hidden="true"></span>BloodOS</div>
+    <div class="pill"><b>1 Blood Source</b> → x86_64 + wasm32</div>
+    <div class="spacer"></div>
+    <div class="stat"><span>Uptime</span><strong id="uptime">0</strong></div>
+    <div class="stat"><span>WASM</span><strong id="wasmSize">__WASM_SIZE__</strong></div>
+    <button class="btn" id="resetBtn" type="button">Reset</button>
+    <button class="btn" id="tickBtn" type="button">Tick +10</button>
+    <button class="btn primary" id="demoBtn" type="button">Run Demo</button>
+  </header>
+  <main class="main">
+    <section class="panel">
+      <div class="panel-h"><h2>ksh</h2><span class="meta">serial console · wasm32</span></div>
+      <div class="term" id="term" aria-live="polite"></div>
+      <div class="input-row">
+        <span class="prompt">ksh&gt;</span>
+        <input id="line" autocomplete="off" spellcheck="false" aria-label="Kernel shell input">
+      </div>
+      <div class="chips" id="chips"></div>
+    </section>
+    <aside class="panel inspector">
+      <div class="panel-h"><h2>Kernel inspector</h2><span class="meta" id="arenaMeta">64 KB arena</span></div>
+      <div class="block">
+        <h3>Frame map <span id="frameStats"></span></h3>
+        <div class="legend">
+          <span><i style="background:#E5484D"></i>Kernel</span>
+          <span><i style="background:#3ECF8E"></i>Process</span>
+          <span><i style="background:#F5A623"></i>VFS</span>
+          <span><i style="background:#1a1d24;box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)"></i>Free</span>
+        </div>
+        <div class="grid" id="frames"></div>
+      </div>
+      <div class="block">
+        <h3>Processes <span id="procCount"></span></h3>
+        <table>
+          <thead><tr><th>PID</th><th>Name</th><th>State</th><th>Ticks</th><th>Pages</th><th></th></tr></thead>
+          <tbody id="procs"></tbody>
+        </table>
+      </div>
+      <div class="block">
+        <h3>In-memory VFS <span id="fileCount"></span></h3>
+        <div id="files"></div>
+      </div>
+    </aside>
+  </main>
+</div>
+<script>
+const WASM_B64 = "__WASM_B64__";
+const ARENA_LEN = 65536;
+const STATE = ["free", "running", "ready", "sleeping"];
+let ex, arena, mem;
+let screen = "";
+let history = [];
+let histIdx = 0;
+let demoTimer = 0;
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function refreshMem() { mem = new Uint8Array(ex.memory.buffer); }
+function readCStringish(ptr, len) {
+  refreshMem();
+  return new TextDecoder().decode(mem.slice(ptr, ptr + len));
+}
+
+function applyOutput(text) {
+  for (const ch of text) {
+    const c = ch.charCodeAt(0);
+    if (c === 12) { screen = ""; continue; }
+    if (c === 8) { screen = screen.slice(0, -1); continue; }
+    if (c === 13) continue;
+    screen += ch;
+  }
+  const term = document.getElementById("term");
+  let shown = screen;
+  if (shown.endsWith("ksh> ")) shown = shown.slice(0, -5);
+  term.textContent = shown;
+  term.scrollTop = term.scrollHeight;
+}
+
+function drain() {
+  refreshMem();
+  const outPtr = ex.blood_alloc(8192, 16) >>> 0;
+  refreshMem();
+  let text = "";
+  for (;;) {
+    const n = ex.kernel_read_output(arena, ARENA_LEN, outPtr, 8192) >>> 0;
+    if (!n) break;
+    refreshMem();
+    text += new TextDecoder().decode(mem.slice(outPtr, outPtr + n));
+  }
+  if (text) applyOutput(text);
+}
+
+function sendChar(code) {
+  const flags = ex.kernel_input_char(arena, ARENA_LEN, code) >>> 0;
+  drain();
+  if (flags & 2) {
+    ex.kernel_init(arena, ARENA_LEN);
+    drain();
+  }
+  renderInspector();
+  return flags;
+}
+
+function runCommand(cmd) {
+  for (const ch of cmd) sendChar(ch.charCodeAt(0));
+  sendChar(10);
+}
+
+function stateName(s) { return STATE[s] || "free"; }
+
+function renderInspector() {
+  document.getElementById("uptime").textContent = String(ex.kernel_uptime(arena, ARENA_LEN) >>> 0);
+  const used = ex.kernel_frames_used(arena, ARENA_LEN) >>> 0;
+  const total = ex.kernel_frames_total() >>> 0;
+  document.getElementById("frameStats").textContent = (used * 256 / 1024).toFixed(1) + " KB used · " + ((total - used) * 256 / 1024).toFixed(1) + " KB free";
+  const grid = document.getElementById("frames");
+  if (grid.childElementCount !== 256) {
+    grid.innerHTML = "";
+    for (let i = 0; i < 256; i++) {
+      const d = document.createElement("div");
+      d.className = "cell f";
+      grid.appendChild(d);
+    }
+  }
+  for (let i = 0; i < 256; i++) {
+    const st = ex.kernel_frame_state(arena, ARENA_LEN, i) >>> 0;
+    const el = grid.children[i];
+    el.className = "cell " + (st === 1 ? "k" : st === 2 ? "p" : st === 3 ? "v" : "f");
+    el.title = "frame " + i + " · " + (st === 1 ? "kernel" : st === 2 ? "process" : st === 3 ? "vfs" : "free");
+  }
+
+  const procs = document.getElementById("procs");
+  procs.innerHTML = "";
+  let shown = 0;
+  const nameBuf = ex.blood_alloc(32, 16) >>> 0;
+  for (let slot = 0; slot < 16; slot++) {
+    const state = ex.kernel_process_state(arena, ARENA_LEN, slot) >>> 0;
+    if (state === 0) continue;
+    shown++;
+    const pid = ex.kernel_process_pid(arena, ARENA_LEN, slot) >>> 0;
+    const ticks = ex.kernel_process_ticks(arena, ARENA_LEN, slot) >>> 0;
+    const pages = ex.kernel_process_pages(arena, ARENA_LEN, slot) >>> 0;
+    const n = ex.kernel_process_name(arena, ARENA_LEN, slot, nameBuf, 32) >>> 0;
+    const name = readCStringish(nameBuf, n);
+    const tr = document.createElement("tr");
+    const protectedPid = pid === 0 || pid === 1;
+    tr.innerHTML = "<td>" + pid + "</td><td>" + name + "</td><td><span class=\"badge " + stateName(state) + "\">" + stateName(state) + "</span></td><td>" + ticks + "</td><td>" + pages + "</td><td></td>";
+    const btn = document.createElement("button");
+    btn.className = "kill";
+    btn.type = "button";
+    btn.textContent = "Kill";
+    btn.disabled = protectedPid;
+    btn.addEventListener("click", () => runCommand("kill " + pid));
+    tr.lastElementChild.appendChild(btn);
+    procs.appendChild(tr);
+  }
+  document.getElementById("procCount").textContent = shown + " active";
+
+  const files = document.getElementById("files");
+  files.innerHTML = "";
+  let fc = 0;
+  for (let slot = 0; slot < 16; slot++) {
+    const n = ex.kernel_file_name(arena, ARENA_LEN, slot, nameBuf, 32) >>> 0;
+    if (!n) continue;
+    fc++;
+    const name = readCStringish(nameBuf, n);
+    const size = ex.kernel_file_size(arena, ARENA_LEN, slot) >>> 0;
+    const b = document.createElement("button");
+    b.className = "file";
+    b.type = "button";
+    b.innerHTML = "<span>" + name + "</span><span>" + size + " bytes</span>";
+    b.addEventListener("click", () => runCommand("cat " + name));
+    files.appendChild(b);
+  }
+  document.getElementById("fileCount").textContent = fc + " files";
+}
+
+async function boot() {
+  const bytes = b64ToBytes(WASM_B64);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  ex = instance.exports;
+  if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+  arena = ex.blood_alloc(ARENA_LEN, 16) >>> 0;
+  ex.kernel_init(arena, ARENA_LEN);
+  screen = "";
+  drain();
+  renderInspector();
+  document.getElementById("line").focus();
+}
+
+const chips = ["help", "ps", "ls", "mem", "cat /etc/motd", "spawn netd", "write /note hi"];
+const chipBox = document.getElementById("chips");
+for (const c of chips) {
+  const b = document.createElement("button");
+  b.className = "chip";
+  b.type = "button";
+  b.textContent = c;
+  b.addEventListener("click", () => { runCommand(c); document.getElementById("line").focus(); });
+  chipBox.appendChild(b);
+}
+
+const line = document.getElementById("line");
+line.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const cmd = line.value;
+    history.push(cmd);
+    histIdx = history.length;
+    for (const ch of cmd) sendChar(ch.charCodeAt(0));
+    sendChar(10);
+    line.value = "";
+    e.preventDefault();
+  } else if (e.key === "ArrowUp") {
+    if (histIdx > 0) histIdx--;
+    line.value = history[histIdx] || "";
+    e.preventDefault();
+  } else if (e.key === "ArrowDown") {
+    if (histIdx < history.length) histIdx++;
+    line.value = history[histIdx] || "";
+    e.preventDefault();
+  }
+});
+
+document.getElementById("resetBtn").addEventListener("click", () => {
+  screen = "";
+  ex.kernel_init(arena, ARENA_LEN);
+  drain();
+  renderInspector();
+  line.focus();
+});
+document.getElementById("tickBtn").addEventListener("click", () => {
+  for (let i = 0; i < 10; i++) ex.kernel_tick(arena, ARENA_LEN);
+  renderInspector();
+});
+document.getElementById("demoBtn").addEventListener("click", () => {
+  screen = "";
+  ex.kernel_init(arena, ARENA_LEN);
+  drain();
+  const demo = ["ps", "spawn netd", "ps", "ls", "cat /etc/motd", "write /hello Blood bare-metal works!", "cat /hello", "mem"];
+  let i = 0;
+  clearInterval(demoTimer);
+  demoTimer = setInterval(() => {
+    if (i >= demo.length) { clearInterval(demoTimer); renderInspector(); return; }
+    runCommand(demo[i++]);
+  }, 280);
+});
+
+setInterval(() => {
+  if (!ex) return;
+  ex.kernel_tick(arena, ARENA_LEN);
+  renderInspector();
+}, 1000);
+
+boot().catch((err) => {
+  document.getElementById("term").textContent = String(err);
+  console.error(err);
+});
+</script>
+</body>
+</html>

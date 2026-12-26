@@ -1,0 +1,6 @@
+Package {
+    name: "bloodos"
+    version: "0.2.0"
+    entry: "bloodos.main"
+    ffi: Ffi { symbols: ["kernel_*"] }
+}

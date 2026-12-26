@@ -1,0 +1,11 @@
+import { chromium } from "/usr/local/lib/pnpm/5/.pnpm/playwright@1.63.0-alpha-2026-08-31/node_modules/playwright/index.mjs";
+const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
+const mob = await browser.newPage({ viewport: { width: 390, height: 844 } });
+await mob.goto("file:///workspace/bloodos/web/index.html");
+await mob.waitForTimeout(600);
+const before = await mob.evaluate(() => ({ bodyScroll: document.body.scrollHeight, bodyClient: document.body.clientHeight, bodyOverflow: getComputedStyle(document.body).overflowY }));
+await mob.evaluate(() => { document.body.scrollTop = 600; document.documentElement.scrollTop = 600; });
+const after = await mob.evaluate(() => ({ bodyTop: document.body.scrollTop, htmlTop: document.documentElement.scrollTop, y: window.scrollY }));
+console.log({ before, after });
+await mob.screenshot({ path: "/tmp/mobile-body-scroll.png" });
+await browser.close();
